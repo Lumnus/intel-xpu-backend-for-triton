@@ -87,7 +87,7 @@ template <unsigned MAX_TILE_HEIGHT, unsigned MAX_BITS_WIDTH_TRANSPOSE>
 BlockIOTileSizeInfo
 getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                    unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                   bool oneMatrixPerLoadForBT) {
+                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
   if (elemSizeInBits > 64)
     return BlockIOTileSizeInfo::unknown();
 
@@ -382,17 +382,32 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       // throw away a tile the transpose path can express.
       rowDim = memContiguousDim;
     } else {
-      // The row dim is the non-fastChange dim that owns an unconsumed
-      // unit-stride register base, i.e. the start of a row-growth doubling
-      // chain. Scan inner-to-outer (highest dim index first) so an outer/batch
-      // dim is only chosen when no inner dim qualifies. This matches the
-      // rowDim < 0 fallback below, which prefers the last dim.
-      for (int dim = static_cast<int>(rank) - 1; dim >= 0; --dim) {
+      // The row dim is the non-fastChange dim along which the row-growth loop
+      // below gets furthest, i.e. the one that gives the tallest tile and so
+      // the fewest messages. A dim whose mask constancy is not a power of 2
+      // would reject the tile, so it is not a candidate. Ties go to the inner
+      // (higher index) dim. If no dim grows past one row, rowDim is left to
+      // the fallback below, which picks the inner one as well.
+      int firstCandidateDim =
+          innerRowDimOnly ? std::max(0, static_cast<int>(rank) - 2) : 0;
+      unsigned bestHeight = 1;
+      for (int dim = static_cast<int>(rank) - 1; dim >= firstCandidateDim;
+           --dim) {
         if (dim == fastChangeDim)
           continue;
-        if (findRegBase(dim, /*stride=*/1)) {
+        unsigned heightLimit = maxTileHeight;
+        if (maskAxisInfo) {
+          int64_t constancy = maskAxisInfo->getConstancy(dim);
+          if (!llvm::isPowerOf2_64(constancy))
+            continue;
+          heightLimit = std::min<int64_t>(heightLimit, constancy);
+        }
+        unsigned height = 1;
+        while ((height << 1) <= heightLimit && findRegBase(dim, height))
+          height <<= 1;
+        if (height > bestHeight) {
+          bestHeight = height;
           rowDim = dim;
-          break;
         }
       }
     }
@@ -477,17 +492,16 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                              std::move(regPackBases));
 }
 
-BlockIOTileSizeInfo getBlockIOLoadTileSize(const LinearLayout &ll,
-                                           unsigned memContiguousDim,
-                                           unsigned elemSizeInBits,
-                                           AxisInfo *maskAxisInfo,
-                                           bool oneMatrixPerLoadForBT) {
+BlockIOTileSizeInfo
+getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
+                       unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
+                       bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
   constexpr unsigned MAX_TILE_HEIGHT_LOAD = 32;
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE = 8 * 4 * 8; // 8xd32. (and 4xd64)
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
           ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
-          oneMatrixPerLoadForBT);
+          oneMatrixPerLoadForBT, innerRowDimOnly);
 
   // Cap vBlocks for loads based on HW constraints.
   unsigned vBlocks = sizeInfo.vBlocks;
@@ -522,7 +536,8 @@ BlockIOTileSizeInfo getBlockIOStoreTileSize(const LinearLayout &ll,
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE =
       8 * 4 * 8; // the transpose store is not supported. This is a dummy input
   return getBlockIOTileSize<MAX_TILE_HEIGHT_STORE, MAX_BITS_WIDTH_TRANSPOSE>(
-      ll, memContiguousDim, elemSizeInBits, maskAxisInfo, false);
+      ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+      /*oneMatrixPerLoadForBT=*/false, /*innerRowDimOnly=*/false);
 }
 
 BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &ll,
@@ -535,7 +550,8 @@ BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &ll,
       64 * 8; // for prefetching, still 64 bytes for transpose case.
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
-          ll, memContiguousDim, elemSizeInBits, maskAxisInfo, false);
+          ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+          /*oneMatrixPerLoadForBT=*/false, /*innerRowDimOnly=*/false);
 
   // Cap vBlocks for prefetches based on HW constraints.
   unsigned vBlocks = sizeInfo.vBlocks;
@@ -788,10 +804,11 @@ FailureOr<LinearLayout> computeTransposeShuffleMapping(
 bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
-                             bool oneMatrixPerLoadForBT,
-                             AxisInfo *maskAxisInfo) {
-  auto sizeInfo = getBlockIOLoadTileSize(ll, memContiguousDim, elemSizeInBits,
-                                         maskAxisInfo, oneMatrixPerLoadForBT);
+                             bool oneMatrixPerLoadForBT, AxisInfo *maskAxisInfo,
+                             bool innerRowDimOnly) {
+  auto sizeInfo =
+      getBlockIOLoadTileSize(ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+                             oneMatrixPerLoadForBT, innerRowDimOnly);
   if (!sizeInfo.isValid())
     return false;
 
@@ -1041,14 +1058,17 @@ bool isDescriptorLoadLowerableTo2DBlock(
   }
   LinearLayout llEncoding = encoding.toLinearLayout(tensorTy.getShape());
   if (!validate2DBlockLoadTile(llEncoding, contiguousDim, elemSizeInBits,
-                               tensorTy, oneMatrixPerLoadForBT)) {
+                               tensorTy, oneMatrixPerLoadForBT,
+                               /*maskAxisInfo=*/nullptr,
+                               /*innerRowDimOnly=*/true)) {
     LDBG("Tile validation failed for descriptor load: " << *op);
     return false;
   }
 
   BlockIOTileSizeInfo sizeInfo =
       getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
-                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT);
+                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
+                             /*innerRowDimOnly=*/true);
 
   // For descriptor loads, the 2D block I/O tile must use only the inner 2
   // dims. Reject if rowDim or colDim falls in a batch dimension.
@@ -1155,15 +1175,18 @@ unsigned estimateLoadHWCost(RankedTensorType type, Operation *loadOp) {
 
   bool oneMatrixPerLoadForBT =
       loadOp->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
+  // Size the tile the way the lowering will: a descriptor load can only tile
+  // its inner two dims.
+  bool innerRowDimOnly = isa<triton::DescriptorLoadOp>(loadOp);
 
   if (!validate2DBlockLoadTile(ll, contiguousDim, elemSizeInBits, type,
                                oneMatrixPerLoadForBT,
-                               /*maskAxisInfo=*/nullptr))
+                               /*maskAxisInfo=*/nullptr, innerRowDimOnly))
     return estimateGatherCost(type);
 
-  BlockIOTileSizeInfo info =
-      getBlockIOLoadTileSize(ll, contiguousDim, elemSizeInBits,
-                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT);
+  BlockIOTileSizeInfo info = getBlockIOLoadTileSize(
+      ll, contiguousDim, elemSizeInBits,
+      /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT, innerRowDimOnly);
   if (!info.isValid())
     return estimateGatherCost(type);
 
@@ -1395,91 +1418,6 @@ std::optional<LimitCmp> matchLimitCmp(Value conjunct, int64_t extent,
   return std::nullopt;
 }
 
-/// Strip `tt.broadcast` layers to reach the narrowest tensor a value is built
-/// from.
-Value peelBroadcasts(Value v) {
-  while (auto broadcastOp = v.getDefiningOp<triton::BroadcastOp>())
-    v = broadcastOp.getSrc();
-  return v;
-}
-
-/// Flatten an `arith.andi` tree into its conjuncts. A `tt.broadcast` of an AND
-/// is distributed over it (`broadcast(and(a, b))` == `and(broadcast(a),
-/// broadcast(b))`), since `tt-reorder-broadcast` may have sunk the AND below
-/// the broadcast; the conjuncts are then matched on their own narrow tensors.
-/// The tree is a DAG, so each value is visited once: a shared AND would
-/// otherwise be expanded once per path to it. AND being idempotent, that also
-/// drops a repeated conjunct.
-void collectConjuncts(Value v, SmallPtrSetImpl<Value> &visited,
-                      SmallVectorImpl<Value> &conjuncts) {
-  if (!visited.insert(v).second)
-    return;
-  if (auto broadcastOp = v.getDefiningOp<triton::BroadcastOp>())
-    if (broadcastOp.getSrc().getDefiningOp<arith::AndIOp>())
-      return collectConjuncts(broadcastOp.getSrc(), visited, conjuncts);
-  if (auto andOp = v.getDefiningOp<arith::AndIOp>()) {
-    collectConjuncts(andOp.getLhs(), visited, conjuncts);
-    collectConjuncts(andOp.getRhs(), visited, conjuncts);
-    return;
-  }
-  conjuncts.push_back(v);
-}
-
-/// The dims `v` varies along, i.e. the non-degenerate dims of the narrowest
-/// tensor it is built from. `std::nullopt` if `v` is not a tensor of the same
-/// rank as the mask, which leaves its per-dim behaviour unknown.
-///
-/// A splat varies along nothing, whatever its shape. The pipeliner's loop
-/// guard reaches a masked load that way -- `and(splat(i > 0), boundaryMask)` --
-/// so missing this would leave every pipelined load unmatched.
-std::optional<SmallVector<unsigned>>
-varyingDims(Value v, ArrayRef<int64_t> tensorShape) {
-  Value narrow = peelBroadcasts(v);
-  DenseElementsAttr splatAttr;
-  if (narrow.getDefiningOp<triton::SplatOp>() ||
-      (matchPattern(narrow, m_Constant(&splatAttr)) && splatAttr.isSplat()))
-    return SmallVector<unsigned>{};
-
-  auto ty = dyn_cast<RankedTensorType>(narrow.getType());
-  if (!ty || ty.getRank() != tensorShape.size())
-    return std::nullopt;
-  SmallVector<unsigned> dims;
-  for (auto [dim, extent] : llvm::enumerate(ty.getShape()))
-    if (extent != 1)
-      dims.push_back(dim);
-  return dims;
-}
-
-/// A pitch-dim upper bound: `index < splat(bound)`.
-struct LimitCmp {
-  Value base; // null for a bare `arange`
-  Value bound;
-};
-
-/// Match a single boundary-check conjunct along a dim of extent \p extent:
-/// `index < splat(bound)`, where `index` is `base + arange(0, extent)` (see
-/// `matchBaseAndRange`). Signed only, as in matchRowLimitMask: the height
-/// formula assumes it.
-std::optional<LimitCmp> matchLimitCmp(Value conjunct, int64_t extent) {
-  Value cmpCandidate = stripExpandDims(peelBroadcasts(conjunct));
-  auto cmpOp = cmpCandidate.getDefiningOp<arith::CmpIOp>();
-  if (!cmpOp || cmpOp.getPredicate() != arith::CmpIPredicate::slt)
-    return std::nullopt;
-
-  Value index = cmpOp.getLhs();
-  std::optional<Value> base = matchBaseAndRange(index, extent);
-  if (!base)
-    return std::nullopt;
-  // The base must have the compare's own type; see matchRowLimitMask.
-  if (*base && base->getType() != getElementTypeOrSelf(index.getType()))
-    return std::nullopt;
-
-  auto boundSplat = cmpOp.getRhs().getDefiningOp<triton::SplatOp>();
-  if (!boundSplat)
-    return std::nullopt;
-  return LimitCmp{*base, boundSplat.getSrc()};
-}
-
 } // namespace
 
 bool isZeroFillOther(Value other) {
@@ -1671,53 +1609,6 @@ matchStoreBoundaryClamp(triton::StoreOp op, unsigned contiguousDim,
   if (colLimitIsHWCompatible(*m, axisInfo, elemSizeInBits))
     clamp.col = clampDim(m->colBase, m->colBound, shape[contiguousDim]);
   return clamp;
-}
-
-std::optional<BoundaryMaskInfo>
-matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
-                       unsigned contiguousDim, bool pitchDimIsBroadcast) {
-  if (!mask || tensorShape.size() < 2 || !isZeroFillOther(other))
-    return std::nullopt;
-
-  unsigned rank = tensorShape.size();
-  unsigned pitchDim = (contiguousDim == rank - 1) ? rank - 2 : rank - 1;
-
-  SmallPtrSet<Value, 8> visited;
-  SmallVector<Value> conjuncts;
-  collectConjuncts(mask, visited, conjuncts);
-
-  BoundaryMaskInfo info;
-  for (Value conjunct : conjuncts) {
-    std::optional<SmallVector<unsigned>> varying =
-        varyingDims(conjunct, tensorShape);
-    if (!varying)
-      return std::nullopt;
-    ArrayRef<unsigned> dims = *varying;
-    // Uniform along the pitch and contiguous dims: a batch-dims-only
-    // predicate (or a splat guard), which stays a mask.
-    if (!llvm::is_contained(dims, pitchDim) &&
-        !llvm::is_contained(dims, contiguousDim)) {
-      info.extraPreds.push_back(conjunct);
-      continue;
-    }
-
-    // Anything else has to be the bound along the pitch dim alone, the one
-    // the hardware clamps, and there can only be one.
-    if (dims.size() != 1 || dims.front() != pitchDim || info.rowBound)
-      return std::nullopt;
-    std::optional<LimitCmp> limit =
-        matchLimitCmp(conjunct, tensorShape[pitchDim]);
-    if (!limit)
-      return std::nullopt;
-    info.rowBase = limit->base;
-    info.rowBound = limit->bound;
-  }
-
-  // `base_height` cannot express a bound when every row is the same row.
-  if (!info.rowBound || pitchDimIsBroadcast)
-    return std::nullopt;
-
-  return info;
 }
 
 Value materializeExtraPred(OpBuilder &builder, Location loc, Value extraPred,
