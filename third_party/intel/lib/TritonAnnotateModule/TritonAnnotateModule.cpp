@@ -43,6 +43,11 @@ struct TritonAnnotateModule
           ttgi::TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName(),
           builder.getUnitAttr());
 
+    if (supportBlockScaleDPASWithFP4)
+      mod->setAttr(ttgi::TritonIntelGPUDialect::
+                       getSupportBlockScaleDPASWithFP4AttrName(),
+                   builder.getUnitAttr());
+
     if (supportBF16Conversion)
       mod->setAttr(
           ttgi::TritonIntelGPUDialect::getSupportBFloat16ConversionAttrName(),
@@ -101,6 +106,11 @@ struct TritonAnnotateModule
       mod->setAttr(
           ttgi::TritonIntelGPUDialect::getSupportPredicatedIOAttrName(),
           builder.getUnitAttr());
+
+    if (supportSubgroupBitcastShuffle)
+      mod->setAttr(ttgi::TritonIntelGPUDialect::
+                       getSupportSubgroupBitcastShuffleAttrName(),
+                   builder.getUnitAttr());
 
     if (supportRoundedDivideSqrt)
       mod->setAttr(

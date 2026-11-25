@@ -18,6 +18,7 @@
 #include "mlir/Interfaces/CastInterfaces.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
@@ -53,7 +54,7 @@ static bool isBlockIOForAllLayoutsExplicitlyDisabled() {
 }
 
 /// True if \p op is tagged for row-major 2D block reads.
-static bool isRowMajorTagged(tt::DescriptorLoadOp op) {
+static bool isRowMajorTagged(Operation *op) {
   auto attr = op->getAttrOfType<StringAttr>(
       ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
   return attr && attr.getValue() ==
@@ -246,7 +247,7 @@ static bool isLeadingRebaseAligned(
   unsigned descRank = op.getDesc().getType().getBlockType().getRank();
   if (srcRank >= descRank)
     return true;
-  unsigned elementWidth = srcType.getElementTypeBitWidth();
+  unsigned elementWidth = getIntOrFloatOrPtrBitWidth(srcType.getElementType());
   if (elementWidth % 8 != 0 || shapeRank != descRank)
     return false;
   unsigned strideDivisor = std::max(1u, 4 / (elementWidth / 8));
@@ -312,16 +313,20 @@ public:
     unsigned threadsPerWarp = ttg::TritonGPUDialect::getThreadsPerWarp(mod);
     // Built on first use, before any relayout. A function's stride verdicts
     // are taken before its loads are retyped, and only scalars are queried.
-    std::unique_ptr<DataFlowSolver> solver;
+    // The guard only calls normalize, which never reads the solver: not run.
+    DataFlowSolver solver;
     std::unique_ptr<tt::intel::SymbolicBoundsProver> prover;
-    bool proverFailed = false;
     mod.walk([&](tt::FuncOp func) {
       bool funcHasDot = false;
+      bool hasTaggedPtrLoad = false;
       SmallVector<tt::DescriptorLoadOp> loads;
       SmallVector<tt::ReduceOp> reduces;
       func.walk([&](Operation *op) {
         if (isa<tt::DotOp, tt::DotScaledOp>(op))
           funcHasDot = true;
+        else if (isa<tt::LoadOp>(op))
+          hasTaggedPtrLoad |=
+              op->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
         else if (auto load = dyn_cast<tt::DescriptorLoadOp>(op))
           loads.push_back(load);
         else if (auto reduce = dyn_cast<tt::ReduceOp>(op))
@@ -339,20 +344,17 @@ public:
           llvm::make_filter_range(loads, isRowMajorTagged));
       if (candidates.empty())
         return;
-      if (!prover && !proverFailed) {
-        LDBG("Building the range analysis for the relayout stride guard");
-        solver = createDataFlowSolver();
-        solver->load<tt::intel::IntegerRangeAnalysis>(
-            mod, getAnalysis<DominanceInfo>());
-        proverFailed = failed(solver->initializeAndRun(mod));
-        if (!proverFailed)
-          prover = std::make_unique<tt::intel::SymbolicBoundsProver>(
-              *solver, getAnalysis<DominanceInfo>(), mod);
-      }
-      if (proverFailed) {
-        LDBG("Range analysis failed; skip relayout");
+      // The stride guard only sees descriptor loads; RemoveLayoutConversions
+      // can move an unanchored tagged pointer load, in either mode, into a
+      // relaid-out layout.
+      if (hasTaggedPtrLoad) {
+        LDBG("Function " << func.getName()
+                         << " has a block_io pointer load; skip relayout");
         return;
       }
+      if (!prover)
+        prover = std::make_unique<tt::intel::SymbolicBoundsProver>(
+            solver, getAnalysis<DominanceInfo>(), mod);
       // A refused load keeps ttig.block_io, so RemoveLayoutConversions could
       // move it into an allowed sibling's layout: all candidates or none.
       if (!llvm::all_of(candidates, [&](tt::DescriptorLoadOp load) {
@@ -444,7 +446,8 @@ private:
       return;
     }
 
-    unsigned elementWidth = tensorType.getElementTypeBitWidth();
+    unsigned elementWidth =
+        getIntOrFloatOrPtrBitWidth(tensorType.getElementType());
     LDBG("elementWidth: " << elementWidth);
 
     // The row_major attribute stamped below requires a unit last stride. The
@@ -558,7 +561,7 @@ private:
           strideInfo ? strideInfo->getStride(otherDim) : -1;
       Type elemTy =
           cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
-      unsigned elemSizeInBytes = elemTy.getIntOrFloatBitWidth() / 8;
+      unsigned elemSizeInBytes = getIntOrFloatOrPtrBitWidth(elemTy) / 8;
       if (otherDimStride >= 0) {
         if ((otherDimStride * elemSizeInBytes) % 16 != 0) {
           LDBG("Non 16-byte aligned stride: " << otherDimStride);
@@ -629,14 +632,19 @@ private:
   /// constancy 1 along the M dim, because the compare visitor can only derive
   /// constancy from the divisibility of both sides.
   ///
-  /// For a `tt::LoadOp`, such a mask may still be a `ttgi::matchRowLimitMask`
-  /// row-limit pattern, so permit block IO here too.
+  /// For a `tt::LoadOp`, such a mask may still be a
+  /// `ttgi::matchBoundaryCheckMask` pattern, whose bounds LowerTo2DBlockLoad
+  /// turns into the message's own `base_height`/`base_width` clamps, so permit
+  /// block IO here too.
   /// `contiguousDim`/`strideInfo` must match what LowerTo2DBlockLoad later
   /// uses, or stamping `ttig.block_io` here de-anchors the load without it
   /// gaining a real 2D block read. For the same reason the bypass is skipped
   /// when LowerTo2DBlockLoad would reject the row pitch
-  /// (`ttgi::isBlockPitchSupported`). Stores aren't covered: nothing
-  /// downstream consumes a store-side row limit.
+  /// (`ttgi::isBlockPitchSupported`) or the column bound's granularity
+  /// (`ttgi::colLimitIsHWCompatible`). A `tt::StoreOp` is also permitted along
+  /// a dim of constancy below 2 where its mask's bound lets
+  /// StoreOpToBlockIOConversion clamp the surface instead
+  /// (`ttgi::matchStoreBoundaryClamp`); the lowering may still refuse.
   template <typename OpType>
   bool maskPermitsBlockTile(OpType op,
                             tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
@@ -652,28 +660,32 @@ private:
         unsigned pitchDim = (*contiguousDim == rank - 1) ? rank - 2 : rank - 1;
         bool pitchDimIsBroadcast =
             strideInfo && strideInfo->getStride(pitchDim) == 0;
-        if (ttgi::matchRowLimitMask(mask, op.getOther(), maskTy.getShape(),
-                                    *contiguousDim, pitchDimIsBroadcast)) {
+        if (std::optional<ttgi::BoundaryMaskInfo> boundary =
+                ttgi::matchBoundaryCheckMask(mask, op.getOther(),
+                                             maskTy.getShape(), *contiguousDim,
+                                             pitchDimIsBroadcast, op)) {
           // Skip the bypass if LowerTo2DBlockLoad would reject the pitch.
-          unsigned elemBits = cast<tt::PointerType>(
-                                  cast<RankedTensorType>(op.getPtr().getType())
-                                      .getElementType())
-                                  .getPointeeType()
-                                  .getIntOrFloatBitWidth();
+          unsigned elemBits = getIntOrFloatOrPtrBitWidth(
+              cast<tt::PointerType>(
+                  cast<RankedTensorType>(op.getPtr().getType())
+                      .getElementType())
+                  .getPointeeType());
           int64_t stride = strideInfo ? strideInfo->getStride(pitchDim) : -1;
           bool pitchOk = ttgi::isBlockPitchSupported(
               stride >= 0 ? std::optional<int64_t>(stride * elemBits / 8)
                           : std::nullopt,
               strideInfo && strideInfo->getStrideValue(pitchDim),
               maskTy.getDimSize(*contiguousDim) * elemBits / 8);
-          if (pitchOk) {
-            LDBG(
-                "Mask is a row-limit pattern; permitting block IO for: " << op);
+          bool colOk = ttgi::colLimitIsHWCompatible(*boundary, axisInfoAnalysis,
+                                                    elemBits);
+          if (pitchOk && colOk) {
+            LDBG("Mask is a boundary-check pattern; permitting block IO for: "
+                 << op);
             return true;
           }
-          LDBG("Row-limit mask, but LowerTo2DBlockLoad would reject the "
-               "pitch; skip the bypass for: "
-               << op);
+          LDBG("Boundary-check mask, but LowerTo2DBlockLoad would reject the "
+               << (pitchOk ? "column bound" : "pitch")
+               << "; skip the bypass for: " << op);
         }
       }
     }
@@ -688,6 +700,16 @@ private:
     // outright and clamps each tile dimension to the constancy along it.
     for (unsigned dim : {rank - 2, rank - 1}) {
       int64_t constancy = maskAxisInfo->getConstancy(dim);
+      if constexpr (std::is_same_v<OpType, tt::StoreOp>) {
+        if (constancy < 2 && contiguousDim &&
+            isStoreSurfaceClamped(op, dim, axisInfoAnalysis, strideInfo, rank,
+                                  *contiguousDim)) {
+          LDBG("Mask constancy along dim "
+               << dim << " is " << constancy
+               << ", but the store's surface is clamped along it");
+          continue;
+        }
+      }
       if (constancy < 2 || !llvm::isPowerOf2_64(constancy)) {
         LDBG("Mask constancy along dim " << dim << " is " << constancy
                                          << ", which degenerates the 2D block "
@@ -696,6 +718,32 @@ private:
       }
     }
     return true;
+  }
+
+  /// Whether the mask and constant pitch of \p op let
+  /// StoreOpToBlockIOConversion clamp its surface along \p dim. The lowering
+  /// still checks the tile in the store's final layout, unknown here, and may
+  /// refuse.
+  static bool
+  isStoreSurfaceClamped(tt::StoreOp op, unsigned dim,
+                        tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                        tt::intel::StrideInfo *strideInfo, unsigned rank,
+                        unsigned contiguousDim) {
+    if (rank != 2)
+      return false;
+    unsigned pitchDim = (contiguousDim == rank - 1) ? rank - 2 : rank - 1;
+    int64_t stride = strideInfo ? strideInfo->getStride(pitchDim) : -1;
+    unsigned elemBits = getIntOrFloatOrPtrBitWidth(
+        cast<RankedTensorType>(op.getValue().getType()).getElementType());
+    std::optional<int64_t> pitchBytes;
+    if (stride > 0)
+      pitchBytes = stride * elemBits / 8;
+    if (!ttgi::isBlockPitchSupported(pitchBytes, /*hasRuntimeStride=*/false, 0))
+      return false;
+    ttgi::StoreBoundaryClamp clamp = ttgi::matchStoreBoundaryClamp(
+        op, contiguousDim, /*pitchDimIsBroadcast=*/stride == 0, pitchBytes,
+        axisInfoAnalysis);
+    return dim == contiguousDim ? clamp.col.has_value() : clamp.row.has_value();
   }
 
   /// Look through cast wrappers (index_cast, extui, extsi, trunci, etc.)
@@ -913,7 +961,7 @@ private:
     // Validate HW constraints common to both loads and stores.
     Type pointeeTy =
         cast<tt::PointerType>(ptrTensorTy.getElementType()).getPointeeType();
-    unsigned elemBits = pointeeTy.getIntOrFloatBitWidth();
+    unsigned elemBits = getIntOrFloatOrPtrBitWidth(pointeeTy);
     unsigned elemBytes = elemBits / 8;
 
     // Minimum pitch is 64 bytes.
@@ -1327,7 +1375,8 @@ private:
     // comparing its input and result types, so a candidate's type can differ.
     tt::TensorDescType descType = cast<tt::TensorDescType>(desc.getType());
     RankedTensorType tensorType = descType.getBlockType();
-    unsigned elementWidth = tensorType.getElementTypeBitWidth();
+    unsigned elementWidth =
+        getIntOrFloatOrPtrBitWidth(tensorType.getElementType());
     LDBG("strideOneDim: " << strideOneDimVal);
 
     // Ensure the base ptr is 4-byte aligned.
@@ -1482,8 +1531,8 @@ private:
   /// The relayout's correctness gates, over all of \p func: all eligible loads
   /// of the function are relaid out, or none. A refused load keeps
   /// ttig.block_io without an anchor, so RemoveLayoutConversions could move it
-  /// into an anchored sibling's layout, making it a 2D read after all. Pointer
-  /// tt.loads tagged for 2D reads are not considered.
+  /// into an anchored sibling's layout, making it a 2D read after all. The
+  /// caller refuses functions with a tagged pointer tt.load.
   static bool satisfiesRelayoutGates(tt::FuncOp func,
                                      ArrayRef<tt::DescriptorLoadOp> loads,
                                      ArrayRef<tt::ReduceOp> reduces,

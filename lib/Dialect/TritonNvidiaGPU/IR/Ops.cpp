@@ -35,6 +35,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/TargetFeatures.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TritonNvidiaGPUOpInterfaces.cpp.inc"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
@@ -706,13 +707,20 @@ static LogicalResult verifyTMAEncoding(Operation *op, TensorDescInterface desc,
       return op->emitOpError(
           "FP6 only supports tiled TMA loads and stores with byte storage");
     auto swizzle = descEnc.getSwizzlingByteWidth();
-    auto width = gpu::getShapePerCTA(descEnc, desc.getShape()).back();
-    if (width < 128 || (swizzle ? swizzle : width) != 128)
+    auto shape = desc.getShape();
+    auto width = gpu::getShapePerCTA(descEnc, shape).back();
+    if (width == 64) {
+      if (!store || swizzle || shape.size() < 2 || shape.size() > 5 ||
+          shape.back() != width || memDesc.getShape() != shape ||
+          nvmma != descEnc)
+        return op->emitOpError("64-value FP6 TMA requires a matching "
+                               "unswizzled rank-2 to rank-5 store");
+    } else if (width < 128 || (swizzle ? swizzle : width) != 128)
       return op->emitOpError("FP6 TMA requires a 128-value box");
   }
   if (nvmma.getTransposed())
     return op->emitOpError("TMA descriptor layout must not be transposed");
-  auto splits = getCTASplitNum(nvmma);
+  auto splits = nvmma.getCGALayout().getCTASplitNum();
   // Gather/scatter get row positions from the x-offsets layout.
   unsigned firstDim = isa<AsyncTMAGatherOp, AsyncTMAScatterOp>(op) ? 1 : 0;
   for (unsigned dim = firstDim; dim < memDesc.getRank(); ++dim)
@@ -1399,6 +1407,10 @@ LogicalResult TCGen5CommitOp::canonicalize(TCGen5CommitOp op,
 LogicalResult TCGen5CommitOp::verify() {
   if (failed(verifyTcgen05Target(getOperation())))
     return failure();
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  if (getEarlyARelease() && module->hasAttr(gpu::AttrTargetName) &&
+      !TargetFeatures::fromModuleOp(module).supportsEarlyARelease())
+    return emitOpError("Early A release requires Rubin");
   auto numDescs = getDescs().size();
   if (numDescs > 4)
     return emitOpError("expected 0 to 4 descriptors, got ") << numDescs;
@@ -1746,6 +1758,9 @@ static LogicalResult verifyTMEMOperand(Operation *op, RankedTensorType type,
     return op->emitOpError(regName) << " must be a 2D tensor";
   if (!type.getEncoding())
     return success();
+  if (gpu::lookupNumWarps(op) < 4)
+    return op->emitOpError(regName)
+           << " register layout must have at least 4 warps";
 
   if (isDistributedLayoutTMemCompatible(op, type, memdesc))
     return success();
@@ -2156,16 +2171,8 @@ SmallVector<uint16_t> getCTABroadcastMasks(bool twoCTAs, ValueRange descs) {
 
 TMAMulticastMaskEncoding getTMAMulticastMaskEncoding(int numCTAs,
                                                      uint16_t broadcastBits) {
-  // Compute the map that goes from cta_id to lead_cta_id (fixedBits)
-  // and the pattern that goes from cta_id to the multicast group (pattern).
-  int blockBits = llvm::Log2_32(numCTAs);
-  uint32_t fixedBits = (~broadcastBits) & (numCTAs - 1);
-  uint32_t pattern = 1;
-  for (int i = 0; i < blockBits; ++i) {
-    if ((fixedBits & (1u << i)) == 0)
-      pattern |= (pattern << (1u << i));
-  }
-  return {fixedBits, pattern};
+  uint32_t varyingBits = broadcastBits & (numCTAs - 1);
+  return {(numCTAs - 1u) ^ varyingBits, getGroupZeroMask(varyingBits)};
 }
 
 } // namespace nvidia_gpu

@@ -1732,9 +1732,10 @@ getBytesOfI32Vectors(Value src) {
 // A dot operand that the DPAS lowering converts itself, one DPAS operand at a
 // time (see isDPASOperandConvertedByDot). Converting it here as well would put
 // the whole conversion ahead of the dot, where CSE then keeps it. The op is
-// replaced by a cast of its fp8 source, which the DPAS lowering reads and
-// erases: if the dot lowering ever used the cast as a converted value instead,
-// the leftover cast would fail the conversion rather than feed undef to DPAS.
+// replaced by a cast of its fp8 source (see createLazyFp8Operand), which the
+// DPAS lowering reads and erases: if the dot lowering ever used the cast as a
+// converted value instead, the leftover cast would fail the conversion rather
+// than feed undef to DPAS.
 struct FpToFpOpConvertedByDotConversion
     : public ConvertOpToLLVMPattern<FpToFpOp> {
   using ConvertOpToLLVMPattern<FpToFpOp>::ConvertOpToLLVMPattern;
@@ -1744,7 +1745,7 @@ struct FpToFpOpConvertedByDotConversion
                   ConversionPatternRewriter &rewriter) const override {
     if (!intel::isDPASOperandConvertedByDot(op))
       return failure();
-    rewriter.replaceOp(op, UnrealizedConversionCastOp::create(
+    rewriter.replaceOp(op, intel::createLazyFp8Operand(
                                rewriter, op.getLoc(),
                                getTypeConverter()->convertType(op.getType()),
                                adaptor.getSrc()));
@@ -2159,8 +2160,6 @@ struct AbsFOpConversion
   }
 };
 
-// FIXME: Remove this IGC W/A (#8626).
-//
 // Without native bf16 arithmetic (LTS drivers), a bf16 `math.fma` is computed
 // in f32 and rounded back once. `arith-emulate-unsupported-floats` only widens
 // arith ops, so it never reaches `math.fma`. This is exact for the
@@ -2187,12 +2186,7 @@ struct FmaOpConversion
       c = intel::convertBf16ToFp32(loc, rewriter, c);
       elemTy = f32_ty;
     }
-    if (!elemTy.isF32())
-      return {LLVM::FMAOp::create(rewriter, loc, elemTy, a, b, c)};
-    auto fmf = LLVM::FastmathFlagsAttr::get(rewriter.getContext(),
-                                            LLVM::FastmathFlags::contract);
-    Value mul = LLVM::FMulOp::create(rewriter, loc, elemTy, a, b, fmf);
-    Value res = LLVM::FAddOp::create(rewriter, loc, elemTy, mul, c, fmf);
+    Value res = LLVM::FMAOp::create(rewriter, loc, elemTy, a, b, c);
     if (widenBf16)
       res = intel::convertFp32ToBf16(loc, rewriter, res, RoundingMode::RTNE);
     return {res};

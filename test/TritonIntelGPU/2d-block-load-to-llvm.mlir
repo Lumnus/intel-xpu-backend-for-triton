@@ -76,7 +76,11 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     %4 = tt.broadcast %3 : tensor<1x32x!tt.ptr<f16>, #dot0> -> tensor<64x32x!tt.ptr<f16>, #dot0>
     %pitch = arith.constant 64 : i32
     %height = arith.constant 1 : i32
-    // CHECK-COUNT-2: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 16, tile_width = 16, tile_height = 8, v_blocks = 2, transpose = false, vnni_transform = false, cache_control = Default}
+    // COM: The pointer is broadcast along the rows (base_height 1), so the two messages that
+    // COM: differ only in their row read the same data: one 2D block load serves both.
+    // CHECK: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 16, tile_width = 16, tile_height = 8, v_blocks = 2, transpose = false, vnni_transform = false, cache_control = Default}
+    // CHECK-NOT: triton_gen.2Dblockload
+    // CHECK: llvm.return
     %width = arith.constant 64 : i32
     %5 = ttig.2d_block_load_from_ptr %4, %pitch, %height, %width {row_major} : (tensor<64x32x!tt.ptr<f16>, #dot0>, i32, i32, i32) -> tensor<64x32xf16, #dot0>
     tt.return
@@ -158,6 +162,96 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     // CHECK: llvm.shufflevector
     %width_3 = arith.constant 64 : i32
     %5 = ttig.2d_block_load_from_ptr %4, %pitch, %height, %width_3 {row_major} : (tensor<64x32x!tt.ptr<f16>, #dot0>, i32, i32, i32) -> tensor<64x32xf16, #dot0>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: A stride=0 (broadcast) load whose row mask changes between the two
+// COM: messages of a warp (%lo is a multiple of 16, so each 8-row message has
+// COM: one predicate). The messages share one 2D block load, predicated on the
+// COM: OR of their predicates, and each message selects its own rows with its
+// COM: own predicate, so a message whose rows are masked off gets `other`.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
+  // CHECK-LABEL: @block_load_from_ptr_broadcast_masked_rows
+  tt.func public @block_load_from_ptr_broadcast_masked_rows(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %lo: i32 {tt.divisibility = 16 : i32}) {
+    %0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>> -> tensor<1x32xi32, #dot0>
+    %2 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x32x!tt.ptr<f16>, #dot0>
+    %3 = tt.addptr %2, %1 : tensor<1x32x!tt.ptr<f16>, #dot0>, tensor<1x32xi32, #dot0>
+    %4 = tt.broadcast %3 : tensor<1x32x!tt.ptr<f16>, #dot0> -> tensor<64x32x!tt.ptr<f16>, #dot0>
+    %rows = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %lo_splat = tt.splat %lo : i32 -> tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %in_rows = arith.cmpi sge, %rows, %lo_splat : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %in_rows_2d = tt.expand_dims %in_rows {axis = 1 : i32} : tensor<64xi1, #ttg.slice<{dim = 1, parent = #dot0}>> -> tensor<64x1xi1, #dot0>
+    %mask = tt.broadcast %in_rows_2d : tensor<64x1xi1, #dot0> -> tensor<64x32xi1, #dot0>
+    %other = arith.constant dense<3.000000e+00> : tensor<64x32xf16, #dot0>
+    %pitch = arith.constant 64 : i32
+    %height = arith.constant 1 : i32
+    %width = arith.constant 64 : i32
+    // CHECK: [[ANY:%.*]] = llvm.or [[PRED0:%.*]], [[PRED1:%.*]] : i1
+    // CHECK: [[Y:%.*]] = llvm.select [[ANY]], {{.*}} : i1, i32
+    // CHECK: triton_gen.2Dblockload {{.*}}, [[Y]] {elem_size_in_bits = 16, tile_width = 16, tile_height = 8, v_blocks = 2
+    // CHECK-NOT: triton_gen.2Dblockload
+    // CHECK: llvm.select [[PRED0]], {{.*}} : i1, vector<8xf16>
+    // CHECK: llvm.select [[PRED0]], {{.*}} : i1, vector<8xf16>
+    // CHECK: llvm.select [[PRED1]], {{.*}} : i1, vector<8xf16>
+    // CHECK: llvm.select [[PRED1]], {{.*}} : i1, vector<8xf16>
+    // CHECK-NOT: triton_gen.2Dblockload
+    // CHECK: llvm.return
+    %5 = ttig.2d_block_load_from_ptr %4, %pitch, %height, %width, %mask, %other {row_major} : (tensor<64x32x!tt.ptr<f16>, #dot0>, i32, i32, i32, tensor<64x32xi1, #dot0>, tensor<64x32xf16, #dot0>) -> tensor<64x32xf16, #dot0>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: As above with a zero `other`, which the lowering drops (isZeroFillConst):
+// COM: each message selects between the shared load and an explicit zero with
+// COM: its own predicate, rather than relying on the hardware's out-of-bounds
+// COM: fill, since the shared load may have read for the other message.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
+  // CHECK-LABEL: @block_load_from_ptr_broadcast_masked_rows_zero_other
+  tt.func public @block_load_from_ptr_broadcast_masked_rows_zero_other(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %lo: i32 {tt.divisibility = 16 : i32}) {
+    %0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>> -> tensor<1x32xi32, #dot0>
+    %2 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x32x!tt.ptr<f16>, #dot0>
+    %3 = tt.addptr %2, %1 : tensor<1x32x!tt.ptr<f16>, #dot0>, tensor<1x32xi32, #dot0>
+    %4 = tt.broadcast %3 : tensor<1x32x!tt.ptr<f16>, #dot0> -> tensor<64x32x!tt.ptr<f16>, #dot0>
+    %rows = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %lo_splat = tt.splat %lo : i32 -> tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %in_rows = arith.cmpi sge, %rows, %lo_splat : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %in_rows_2d = tt.expand_dims %in_rows {axis = 1 : i32} : tensor<64xi1, #ttg.slice<{dim = 1, parent = #dot0}>> -> tensor<64x1xi1, #dot0>
+    %mask = tt.broadcast %in_rows_2d : tensor<64x1xi1, #dot0> -> tensor<64x32xi1, #dot0>
+    %other = arith.constant dense<0.000000e+00> : tensor<64x32xf16, #dot0>
+    %pitch = arith.constant 64 : i32
+    %height = arith.constant 1 : i32
+    %width = arith.constant 64 : i32
+    // CHECK: [[ANY:%.*]] = llvm.or [[PRED0:%.*]], [[PRED1:%.*]] : i1
+    // CHECK: [[ZERO:%.*]] = llvm.mlir.constant(0.000000e+00 : f16) : f16
+    // CHECK: [[Y:%.*]] = llvm.select [[ANY]], {{.*}} : i1, i32
+    // CHECK: triton_gen.2Dblockload {{.*}}, [[Y]] {elem_size_in_bits = 16, tile_width = 16, tile_height = 8, v_blocks = 2
+    // CHECK-NOT: triton_gen.2Dblockload
+    // CHECK-COUNT-7: llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK: [[Z0:%.*]] = llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK-NEXT: llvm.select [[PRED0]], {{%.*}}, [[Z0]] : i1, vector<8xf16>
+    // CHECK-COUNT-7: llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK: [[Z1:%.*]] = llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK-NEXT: llvm.select [[PRED0]], {{%.*}}, [[Z1]] : i1, vector<8xf16>
+    // CHECK-COUNT-7: llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK: [[Z2:%.*]] = llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK-NEXT: llvm.select [[PRED1]], {{%.*}}, [[Z2]] : i1, vector<8xf16>
+    // CHECK-COUNT-7: llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK: [[Z3:%.*]] = llvm.insertelement [[ZERO]], {{%.*}}[{{%.*}} : i32] : vector<8xf16>
+    // CHECK-NEXT: llvm.select [[PRED1]], {{%.*}}, [[Z3]] : i1, vector<8xf16>
+    // CHECK-NOT: triton_gen.2Dblockload
+    // CHECK: llvm.return
+    %5 = ttig.2d_block_load_from_ptr %4, %pitch, %height, %width, %mask, %other {row_major} : (tensor<64x32x!tt.ptr<f16>, #dot0>, i32, i32, i32, tensor<64x32xi1, #dot0>, tensor<64x32xf16, #dot0>) -> tensor<64x32xf16, #dot0>
     tt.return
   }
 }
@@ -547,6 +641,56 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     // CHECK: llvm.and %[[DROP]], %{{.*}} : i1
     // CHECK: triton_gen.2Dblockload
     %0 = ttig.2d_block_load %arg0, %arg1, %arg2, %arg3[%arg4, %arg5] batch_offsets[%arg6] batch_shapes[%arg7] {row_major, pad_nan} : !tt.ptr<f16> -> tensor<64x32xf16, #dot0>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: A masked ttig.2d_block_load_from_ptr whose `other` is a zero bitcast to
+// COM: packed fp4 (the zero padding LowerTo2DBlockLoad builds for fp4e2m1x2) is
+// COM: lowered like an i8 zero splat: the block load fills zeros, so there is no
+// COM: per-element select with `other` after each load.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 4, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 32], B = [32, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=2}>
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
+  // CHECK-LABEL: @block_load_from_ptr_masked_fp4x2_zero_other
+  // CHECK: triton_gen.2Dblockload
+  // CHECK-NOT: llvm.select {{.*}} : i1, vector<16xi8>
+  // CHECK: triton_gen.2Dblockload
+  // CHECK-NOT: llvm.select {{.*}} : i1, vector<16xi8>
+  // CHECK: llvm.return
+  tt.func public @block_load_from_ptr_masked_fp4x2_zero_other(%arg0: !tt.ptr<!tt.fp4e2m1x2> {tt.divisibility = 16 : i32}, %m: i1) -> tensor<64x32x!tt.fp4e2m1x2, #dot0> {
+    %zero = arith.constant dense<0> : tensor<64x32xi8, #dot0>
+    %other = tt.bitcast %zero : tensor<64x32xi8, #dot0> -> tensor<64x32x!tt.fp4e2m1x2, #dot0>
+    %mask = tt.splat %m : i1 -> tensor<64x32xi1, #dot0>
+    %0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>> -> tensor<1x32xi32, #dot0>
+    %2 = tt.splat %arg0 : !tt.ptr<!tt.fp4e2m1x2> -> tensor<1x32x!tt.ptr<!tt.fp4e2m1x2>, #dot0>
+    %3 = tt.addptr %2, %1 : tensor<1x32x!tt.ptr<!tt.fp4e2m1x2>, #dot0>, tensor<1x32xi32, #dot0>
+    %4 = tt.broadcast %3 : tensor<1x32x!tt.ptr<!tt.fp4e2m1x2>, #dot0> -> tensor<64x32x!tt.ptr<!tt.fp4e2m1x2>, #dot0>
+    %pitch = arith.constant 64 : i32
+    %height = arith.constant 8 : i32
+    %width = arith.constant 32 : i32
+    %5 = ttig.2d_block_load_from_ptr %4, %pitch, %height, %width, %mask, %other {row_major} : (tensor<64x32x!tt.ptr<!tt.fp4e2m1x2>, #dot0>, i32, i32, i32, tensor<64x32xi1, #dot0>, tensor<64x32x!tt.fp4e2m1x2, #dot0>) -> tensor<64x32x!tt.fp4e2m1x2, #dot0>
+    tt.return %5 : tensor<64x32x!tt.fp4e2m1x2, #dot0>
+  }
+}
+
+// -----
+
+// COM: pad_nan on a packed fp4 block load: e2m1 has no NaN encoding, so the
+// COM: out-of-bounds elements are filled with zero bits, as for a host-side
+// COM: descriptor, instead of a NaN of a float type.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 4, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 32], B = [32, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=2}>
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
+  // CHECK-LABEL: @block_load_pad_nan_fp4x2
+  tt.func public @block_load_pad_nan_fp4x2(%arg0: !tt.ptr<!tt.fp4e2m1x2>, %arg1: i32, %arg2: i32, %arg3: i32, %arg4: i32, %arg5: i32) {
+    // CHECK: triton_gen.2Dblockload
+    // CHECK: %[[ZERO:.*]] = llvm.mlir.constant(dense<0> : vector<16xi8>) : vector<16xi8>
+    // CHECK: llvm.select %{{.*}}, %{{.*}}, %[[ZERO]] : vector<16xi1>, vector<16xi8>
+    %0 = ttig.2d_block_load %arg0, %arg1, %arg2, %arg3[%arg4, %arg5] {row_major, pad_nan} : !tt.ptr<!tt.fp4e2m1x2> -> tensor<64x32x!tt.fp4e2m1x2, #dot0>
     tt.return
   }
 }

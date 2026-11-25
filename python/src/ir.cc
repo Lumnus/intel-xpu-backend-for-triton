@@ -170,6 +170,29 @@ OpPrintingFlags getOpPrintingFlags() {
   return printingFlags;
 }
 
+// Owns a top-level ModuleOp returned to Python and erases it when the Python
+// object is destroyed. Holds a reference to the Python MLIRContext object,
+// which is released after the module has been erased.
+struct OwningModuleOp : public ModuleOp {
+  OwningModuleOp(ModuleOp mod, py::object context)
+      : ModuleOp(mod), context(std::move(context)) {}
+  OwningModuleOp(OwningModuleOp &&other) noexcept
+      : ModuleOp(other), context(std::move(other.context)) {
+    static_cast<ModuleOp &>(other) = ModuleOp();
+  }
+  OwningModuleOp(const OwningModuleOp &) = delete;
+  OwningModuleOp &operator=(const OwningModuleOp &) = delete;
+  OwningModuleOp &operator=(OwningModuleOp &&) = delete;
+  ~OwningModuleOp() {
+    if (getOperation() && !getOperation()->getBlock()) {
+      getOperation()->erase();
+    }
+  }
+
+private:
+  py::object context;
+};
+
 py::list getTensorDescMetadata(ModuleOp &mod) {
   TritonSourceMgrDiagnosticHandler handler =
       setupTritonDiagnosticHandler(mod.getContext());
@@ -194,8 +217,7 @@ py::list getTensorDescMetadata(ModuleOp &mod) {
     auto encoding = descTy.getSharedLayout();
 
     py::dict metadata;
-    if (isa<ttg::NVMMASharedEncodingAttr>(encoding)) {
-      auto mmaEncoding = dyn_cast<ttg::NVMMASharedEncodingAttr>(encoding);
+    if (auto mmaEncoding = dyn_cast<ttg::NVMMASharedEncodingAttr>(encoding)) {
       auto swizzle = ttng::getTMASwizzleMode(arg.getLoc(), descTy);
       auto elemType = ttng::getTMAElementType(arg.getLoc(), descTy);
       if (failed(swizzle) || failed(elemType))
@@ -203,13 +225,16 @@ py::list getTensorDescMetadata(ModuleOp &mod) {
       auto tmaMode = isIm2Col ? ttg::TMAMode::Im2Col : ttg::TMAMode::Tiled;
       auto blockSize =
           ttng::getTMABlockShape(descTy, /*packedSize=*/false, tmaMode);
+      // CUDA assigns the same element type to both FP6 packing modes.
+      if (!isIm2Col && blockSize.back() == 64 &&
+          mmaEncoding.getPadding() == ttg::NVMmaPadding::B6x16P32)
+        throw py::type_error("64-value FP6 host maps require store packing");
       metadata["swizzle"] = *swizzle;
       metadata["elem_size"] =
           getIntOrFloatOrPtrBitWidth(descTy.getElementType()) / 8;
       metadata["elem_type"] = *elemType;
       metadata["block_size"] =
           std::vector<int>(blockSize.begin(), blockSize.end());
-      metadata["fp4_padded"] = mmaEncoding && mmaEncoding.isPaddedFp4();
       metadata["is_im2col"] = isIm2Col;
     } else {
       auto blockShape = descTy.getShape();
@@ -446,11 +471,20 @@ void init_triton_ir(py::module_ &m) {
                definingOp->setAttr(name, attr);
              } else {
                auto arg = mlir::cast<BlockArgument>(self);
-               int id = arg.getArgNumber();
-               std::string attrName = name + "_arg" + std::to_string(id);
                Block *owner = arg.getOwner();
-               if (owner->isEntryBlock() &&
-                   !isa<FuncOp>(owner->getParentOp())) {
+               if (isa<FuncOp>(owner->getParentOp())) {
+                 // Arguments have no defining operation to carry the hint.
+                 // Place it at the block start so it also dominates uses
+                 // emitted before the hint, as for hints on operation results.
+                 OpBuilder builder(owner, owner->begin());
+                 auto annotate =
+                     AnnotateOp::create(builder, self.getLoc(), self);
+                 self.replaceAllUsesExcept(annotate.getResult(), annotate);
+                 self = annotate.getResult();
+                 annotate->setAttr(name, attr);
+               } else if (owner->isEntryBlock()) {
+                 int id = arg.getArgNumber();
+                 std::string attrName = name + "_arg" + std::to_string(id);
                  owner->getParentOp()->setAttr(attrName, attr);
                }
              }
@@ -709,8 +743,7 @@ void init_triton_ir(py::module_ &m) {
              return py::str(s.c_str(), s.size());
            });
 
-  // dynamic_attr is used to transfer ownership of the MLIR context to the
-  // module
+  // dynamic_attr is used to attach attributes such as module.context in Python
   py::class_<ModuleOp, OpState>(m, "module", py::dynamic_attr())
       .def("dump", &ModuleOp::dump)
       .def("str",
@@ -801,6 +834,8 @@ void init_triton_ir(py::module_ &m) {
              self.walk(fn);
            });
 
+  py::class_<OwningModuleOp, ModuleOp>(m, "_owning_module", py::dynamic_attr());
+
   m.def("make_attr", [](const std::vector<int> &values, MLIRContext &context) {
     return mlir::cast<Attribute>(DenseIntElementsAttr::get(
         RankedTensorType::get({static_cast<int64_t>(values.size())},
@@ -816,7 +851,7 @@ void init_triton_ir(py::module_ &m) {
             parseSourceFile<ModuleOp>(inputFilename, &context);
         if (!module)
           throw std::runtime_error("Parse MLIR file failed.");
-        return module->clone();
+        return OwningModuleOp(module.release(), py::find(&context));
       },
       ret::move);
 
@@ -914,8 +949,9 @@ void init_triton_ir(py::module_ &m) {
            })
       // getters
       .def("create_module",
-           [](TritonOpBuilder &self) -> ModuleOp {
-             return self.create<ModuleOp>();
+           [](TritonOpBuilder &self) -> OwningModuleOp {
+             return OwningModuleOp(self.create<ModuleOp>(),
+                                   py::find(self.getContext()));
            })
       // insertion block/point
       .def("set_insertion_point_to_start",
@@ -1022,16 +1058,19 @@ void init_triton_ir(py::module_ &m) {
              return Value(self.create<arith::ConstantIntOp>(
                  self.getBuilder().getI64Type(), v));
            })
+      // fp16 and bf16 constants take a double so that the Python float is
+      // rounded once, to the target type, rather than through fp32 first.
       .def("get_bf16",
-           [](TritonOpBuilder &self, float v) -> Value {
+           [](TritonOpBuilder &self, double v) -> Value {
              auto type = self.getBuilder().getBF16Type();
              return self.create<arith::ConstantOp>(
                  self.getBuilder().getFloatAttr(type, v));
            })
       .def("get_fp16",
-           [](TritonOpBuilder &self, float v) -> Value {
+           [](TritonOpBuilder &self, double v) -> Value {
+             auto type = self.getBuilder().getF16Type();
              return self.create<arith::ConstantOp>(
-                 self.getBuilder().getF16FloatAttr(v));
+                 self.getBuilder().getFloatAttr(type, v));
            })
       .def("get_fp32",
            [](TritonOpBuilder &self, float v) -> Value {
@@ -1380,6 +1419,10 @@ void init_triton_ir(py::module_ &m) {
       .def("create_mul",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
              return self.create<arith::MulIOp>(lhs, rhs);
+           })
+      .def("create_clmul",
+           [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
+             return self.create<triton::ClMulOp>(lhs, rhs);
            })
       .def("create_umulhi",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
@@ -1959,6 +2002,14 @@ void init_triton_ir(py::module_ &m) {
       .def("create_barrier",
            [](TritonOpBuilder &self) {
              self.create<triton::gpu::BarrierOp>(triton::gpu::AddrSpace::All);
+           })
+      .def("create_fpsan_barrier",
+           [](TritonOpBuilder &self, Value &input) -> Value {
+             return self.create<FpSanBarrierOp>(input.getType(), input);
+           })
+      .def("create_fpsan_homomorphic_cast",
+           [](TritonOpBuilder &self, Value &input, Type &dstType) -> Value {
+             return self.create<FpSanHomomorphicCastOp>(dstType, input);
            })
       // Make a tensor descriptor
       .def("create_make_tensor_descriptor",
