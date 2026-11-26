@@ -762,6 +762,26 @@ def has_spirv_2d_block_io(ver: str | None) -> bool:
     return int(m.group(3)) >= 39122
 
 
+def has_dp4a_operand_order_fix(ver: str | None) -> bool:
+    """
+    Whether this driver's IGC folds an integer mul/add chain into `dp4a` without mis-pairing its operands (#7854).
+
+    IGC before 2.42 sorted the extract indices of each `dp4a` input vector independently when it reordered them, so a
+    chain whose two sides are indexed in different orders computed sum_j a[permA(j)] * b[permB(j)]; the fix is
+    intel/intel-graphics-compiler@53cab49e2 ("Fix dp4a reorder optimisation when operand's indexes order mismatches"),
+    first released in IGC 2.42. compute-runtime 26.35.39758.10 is built with IGC 2.41.5 and 26.40.40196.8, the next
+    release, with IGC 2.42.6 (their release notes), so the cutoff is build 40196. `ver` is read as in
+    `has_spirv_2d_block_io`: the compute-runtime build number is the third field. A missing or unparsable version keeps
+    the explicit dp4a lowering, which is correct with every IGC.
+    """
+    if not ver:
+        return False
+    m = _VERSION_PATTERN.match(ver)
+    if not m:
+        return False
+    return int(m.group(3)) >= 40196
+
+
 @lru_cache
 def get_ocloc_version() -> str | None:
     """The version of the `ocloc` on PATH, e.g. `26.18.38308.1`, or None if it can't be determined."""
